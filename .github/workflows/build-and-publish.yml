@@ -18,10 +18,8 @@
 #   INTERNAL_REGISTRY            registry hostname (e.g. registry.home.lan:5000)
 #   INTERNAL_REGISTRY_USERNAME   login user
 #   INTERNAL_REGISTRY_PASSWORD   login password / token
-#   PORTAINER_WEBHOOK_URL        full Portainer service-update webhook URL
-#   TS_OAUTH_CLIENT_ID           Tailscale OAuth client (only needed if
-#   TS_OAUTH_SECRET              the internal registry / Portainer live
-#                                inside a Tailnet)
+#   TS_OAUTH_CLIENT_ID           Tailscale OAuth client for a private registry
+#   TS_OAUTH_SECRET              Tailscale OAuth client secret
 
 name: Build and publish
 
@@ -44,6 +42,10 @@ on:
       - "LICENSE*"
       - ".gitignore"
       - "CLAUDE.md"
+
+concurrency:
+  group: skulid-build-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -116,11 +118,10 @@ jobs:
         run: go test -race -count=1 ./...
 
   docker:
-    needs: integration
+    needs: [integration, security]
     runs-on: ubuntu-latest
     env:
       INTERNAL_REGISTRY: ${{ secrets.INTERNAL_REGISTRY }}
-      PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
       TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
 
     steps:
@@ -152,7 +153,7 @@ jobs:
             echo "is_tag_push=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Bump version and push tag
+      - name: Compute release version
         id: bump
         if: |
           github.event_name == 'push' &&
@@ -170,17 +171,18 @@ jobs:
             patch:patch,
             fix:patch
 
-      - name: Create GitHub release
+          dry_run: true
+
+      - name: Connect to the private registry over Tailscale
         if: |
-          github.event_name == 'push' &&
-          github.ref == 'refs/heads/main' &&
-          steps.bump.outputs.new_tag != ''
-        uses: ncipollo/release-action@v1
+          github.event_name != 'pull_request' &&
+          env.INTERNAL_REGISTRY != '' &&
+          env.TS_OAUTH_CLIENT_ID != ''
+        uses: tailscale/github-action@v4
         with:
-          tag: ${{ steps.bump.outputs.new_tag }}
-          name: ${{ steps.bump.outputs.new_tag }}
-          body: ${{ steps.bump.outputs.changelog }}
-          token: ${{ secrets.GITHUB_TOKEN }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
 
       - name: Set up Docker Buildx
         if: github.event_name != 'pull_request'
@@ -244,6 +246,7 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.tags.outputs.tags }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           provenance: true
           sbom: true
           build-args: |
@@ -300,21 +303,30 @@ jobs:
           sarif_file: trivy.sarif
           category: trivy-image
 
-      - name: Connect to Tailscale
-        if: |
-          github.event_name != 'pull_request' &&
-          env.TS_OAUTH_CLIENT_ID != ''
-        uses: tailscale/github-action@v4
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-
-      - name: Trigger Portainer redeploy
-        if: |
-          github.event_name != 'pull_request' &&
-          env.PORTAINER_WEBHOOK_URL != ''
+      - name: Verify the published image
+        if: steps.bump.outputs.new_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.new_tag }}
         run: |
-          curl -fsS -X POST "${PORTAINER_WEBHOOK_URL}" \
-            -H 'Content-Type: application/json' \
-            --data "{\"image\":\"${REGISTRY}/${IMAGE_NAME}:${{ steps.tags.outputs.app_version }}\"}"
+          set -euo pipefail
+          image="${REGISTRY}/${IMAGE_NAME}:${RELEASE_TAG}"
+          docker pull --platform=linux/amd64 "$image"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$GITHUB_SHA"
+          docker buildx imagetools inspect --raw "$image" | jq -e '
+            [.manifests[] | select(.platform.os == "linux") | .platform.architecture]
+            | (index("amd64") != null and index("arm64") != null)
+          ' >/dev/null
+
+      - name: Tag the verified source
+        if: steps.bump.outputs.new_tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.new_tag }}
+        run: git push origin "${GITHUB_SHA}:refs/tags/${RELEASE_TAG}"
+
+      - name: Publish the verified release
+        if: steps.bump.outputs.new_tag != ''
+        uses: ncipollo/release-action@v1.21.0
+        with:
+          tag: ${{ steps.bump.outputs.new_tag }}
+          name: ${{ steps.bump.outputs.new_tag }}
+          body: ${{ steps.bump.outputs.changelog }}
