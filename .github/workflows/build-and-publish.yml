@@ -118,7 +118,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   docker:
-    needs: integration
+    needs: [integration, security]
     runs-on: ubuntu-latest
     env:
       INTERNAL_REGISTRY: ${{ secrets.INTERNAL_REGISTRY }}
