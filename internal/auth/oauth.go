@@ -51,10 +51,13 @@ func SubMismatch(expect, got string) bool {
 
 type OAuthProvider struct {
 	cfg *oauth2.Config
+	// UserInfoURL is Google's OIDC userinfo endpoint; tests point it at a fake.
+	UserInfoURL string
 }
 
 func NewOAuthProvider(clientID, clientSecret, redirectURL string) *OAuthProvider {
 	return &OAuthProvider{
+		UserInfoURL: "https://openidconnect.googleapis.com/v1/userinfo",
 		cfg: &oauth2.Config{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
@@ -157,7 +160,7 @@ type UserInfo struct {
 // FetchUserInfo calls the OpenID Connect userinfo endpoint with the access token.
 func (p *OAuthProvider) FetchUserInfo(ctx context.Context, tok *oauth2.Token) (*UserInfo, error) {
 	client := p.cfg.Client(ctx, tok)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://openidconnect.googleapis.com/v1/userinfo", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.UserInfoURL, nil)
 	if err != nil {
 		return nil, err
 	}
