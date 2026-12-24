@@ -118,7 +118,15 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	if action == nil {
 		return errors.New("action not found")
 	}
-	if action.Status != db.PendingStatusPending {
+	status := db.PendingStatusRejected
+	if apply {
+		status = db.PendingStatusApplied
+	}
+	claimed, err := a.pending.Claim(ctx, actionID, status)
+	if err != nil {
+		return err
+	}
+	if !claimed {
 		return errors.New("action already resolved")
 	}
 

@@ -253,6 +253,20 @@ func (r *AIPendingActionRepo) ListForMessage(ctx context.Context, messageID int6
 	return collectPendingActions(rows)
 }
 
+// Claim moves a pending action to status in one statement and reports
+// whether this caller won it. The check and the write have to be a single
+// UPDATE: checking Status after a Get lets two concurrent Applies both see
+// "pending" and both execute the write against Google.
+func (r *AIPendingActionRepo) Claim(ctx context.Context, id int64, status string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE ai_pending_action SET status = $2, resolved_at = NOW()
+		WHERE id = $1 AND status = 'pending'`, id, status)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *AIPendingActionRepo) Resolve(ctx context.Context, id int64, status string, result json.RawMessage) error {
 	if len(result) == 0 {
 		result = json.RawMessage(`null`)
