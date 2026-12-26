@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,7 +125,25 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	}
 	claimed, err := a.pending.Claim(ctx, actionID, status)
 	if err != nil {
-		return err
+		// The UPDATE may have committed even if its reply was lost.
+		// Observation cannot prove who won. Never dispatch, retry or
+		// synthesize a result from this read, even on an exact match.
+		verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		current, readErr := a.pending.Get(verify, actionID)
+		observation := "claim unconfirmed"
+		if readErr == nil && current != nil && current.ID == action.ID &&
+			current.ConversationID == action.ConversationID && current.MessageID == action.MessageID &&
+			current.ToolUseID == action.ToolUseID && current.ToolName == action.ToolName &&
+			bytes.Equal(current.ToolInput, action.ToolInput) {
+			switch current.Status {
+			case db.PendingStatusPending:
+				observation = "claim unconfirmed, action still pending at last check"
+			case db.PendingStatusApplied, db.PendingStatusRejected:
+				observation = "action claimed, ownership unconfirmed"
+			}
+		}
+		return errors.New(observation + ". This request did not dispatch the action. Do not repeat it. Please reconcile the conversation, audit and external outcome before proceeding")
 	}
 	if !claimed {
 		// A newer attempt may have won after Get. Never rerun its effect,

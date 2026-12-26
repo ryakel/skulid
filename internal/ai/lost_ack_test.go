@@ -20,11 +20,12 @@ import (
 )
 
 // Only used against the disposable, unencrypted loopback dbtest instance.
-// Drop one server-confirmed COMMIT response before pgx can consume it.
+// Drop one server-confirmed COMMIT or UPDATE response before pgx can consume it.
 type ackLossConn struct {
 	net.Conn
 	armed       *atomic.Bool
 	afterCommit func()
+	claim       bool
 	tail        []byte
 }
 
@@ -32,6 +33,9 @@ func (c *ackLossConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 && c.armed.Load() {
 		marker := []byte("C\x00\x00\x00\x0bCOMMIT\x00")
+		if c.claim {
+			marker = []byte("C\x00\x00\x00\x0dUPDATE 1\x00")
+		}
 		buf := append(c.tail, b[:n]...)
 		if bytes.Contains(buf, marker) && c.armed.CompareAndSwap(true, false) {
 			c.Conn.Close()
@@ -72,15 +76,30 @@ func TestLostCommitAcknowledgement(t *testing.T) {
 		"differentOutcome": `UPDATE ai_pending_action SET result_jsonb='{"content":"unrelated","is_error":false}'`,
 	}
 	for name, sql := range cases {
-		t.Run(name, func(t *testing.T) { checkLostAck(t, sql, false) })
+		t.Run(name, func(t *testing.T) { checkLostAck(t, sql, false, "") })
 	}
 }
 
 func TestFinalizeCommitRollback(t *testing.T) {
-	checkLostAck(t, "", true)
+	checkLostAck(t, "", true, "")
 }
 
-func checkLostAck(t *testing.T, mutation string, abortOnly bool) {
+func TestClaimAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"apply", "reject", "abort", "missing", "changed", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			change := ""
+			if mode == "missing" {
+				change = "DELETE FROM ai_pending_action"
+			}
+			if mode == "changed" {
+				change = "UPDATE ai_pending_action SET tool_name='other'"
+			}
+			checkLostAck(t, change, false, mode)
+		})
+	}
+}
+
+func checkLostAck(t *testing.T, mutation string, abortOnly bool, claimMode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	clean := dbtest.New(t)
@@ -89,7 +108,11 @@ func checkLostAck(t *testing.T, mutation string, abortOnly bool) {
 		t.Skip("fault injection requires a disposable plaintext loopback database")
 	}
 	fake := &singleCalendarWrite{abortOnly: abortOnly}
+	var offline atomic.Bool
 	afterCommit := func() {
+		if claimMode == "offline" {
+			offline.Store(true)
+		}
 		if mutation != "" {
 			tag, err := clean.Exec(ctx, mutation)
 			if err != nil || tag.RowsAffected() != 1 {
@@ -99,11 +122,14 @@ func checkLostAck(t *testing.T, mutation string, abortOnly bool) {
 	}
 	dial := cfg.ConnConfig.DialFunc
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if offline.Load() {
+			return nil, io.ErrUnexpectedEOF
+		}
 		conn, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		return &ackLossConn{Conn: conn, armed: &fake.armed, afterCommit: afterCommit}, nil
+		return &ackLossConn{Conn: conn, armed: &fake.armed, afterCommit: afterCommit, claim: claimMode != ""}, nil
 	}
 	loss, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -153,6 +179,72 @@ func checkLostAck(t *testing.T, mutation string, abortOnly bool) {
 		t.Fatalf("stage: %d %v", len(actions), err)
 	}
 	id := actions[0].ID
+	if claimMode != "" {
+		_, err := clean.Exec(ctx, `CREATE SEQUENCE claims; CREATE TABLE claim_abort (abort boolean);
+            CREATE FUNCTION count_claims() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('claims');
+                IF EXISTS (SELECT FROM claim_abort) THEN RAISE EXCEPTION 'synthetic rollback'; END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER record_claim BEFORE UPDATE OF status ON ai_pending_action
+            FOR EACH STATEMENT EXECUTE FUNCTION count_claims()`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimMode == "abort" {
+			if _, err := clean.Exec(ctx, `INSERT INTO claim_abort VALUES(true)`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		apply := claimMode != "reject"
+		fake.armed.Store(claimMode != "abort")
+		err = a.ResolvePendingAction(ctx, id, apply)
+		if fake.armed.Load() || err == nil || !strings.Contains(err.Error(), "reconcile") || !strings.Contains(err.Error(), "Do not repeat") {
+			t.Fatalf("missing claim warning: %v", err)
+		}
+		var attempts int
+		if e := clean.QueryRow(ctx, `SELECT last_value FROM claims WHERE is_called`).Scan(&attempts); e != nil || attempts != 1 {
+			t.Fatalf("claim attempts=%d, query=%v", attempts, e)
+		}
+		after, second := build(clean)
+		row, e := after.pending.Get(ctx, id)
+		if e != nil {
+			t.Fatal(e)
+		}
+		switch claimMode {
+		case "changed", "offline":
+			if row == nil || row.Status != db.PendingStatusApplied || !strings.HasPrefix(err.Error(), "claim unconfirmed.") {
+				t.Fatalf("untrusted proof: %v", err)
+			}
+		case "missing":
+			if row != nil || !strings.Contains(err.Error(), "unconfirmed") {
+				t.Fatalf("missing action: %v", err)
+			}
+		case "abort":
+			if row == nil || row.Status != db.PendingStatusPending || !strings.Contains(err.Error(), "pending") {
+				t.Fatalf("aborted claim: %v", err)
+			}
+		default:
+			want := db.PendingStatusApplied
+			if !apply {
+				want = db.PendingStatusRejected
+			}
+			if row == nil || row.Status != want || len(row.Result) != 0 || !strings.Contains(err.Error(), "claimed") {
+				t.Fatalf("lost claim: %v", err)
+			}
+			for _, retry := range []bool{true, false} {
+				if e := after.ResolvePendingAction(ctx, id, retry); e == nil || !strings.Contains(e.Error(), "already claimed") {
+					t.Fatalf("repeat: %v", e)
+				}
+			}
+		}
+		audit, e := after.audit.Recent(ctx, 3)
+		if e != nil || len(audit) != 0 || fake.calls.Load() != 0 || first.count.Load() != 0 || second.count.Load() != 0 {
+			t.Fatal("unexpected side effect")
+		}
+		return
+	}
 	if abortOnly {
 		// Sequence advances survive rollback, so the second attempt succeeds.
 		_, err := clean.Exec(ctx, `CREATE SEQUENCE attempts;
