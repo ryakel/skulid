@@ -277,3 +277,48 @@ docker compose down -v   # -v removes the db_data volume
 ```
 
 Reconnect Google accounts after restart.
+
+## A calendar creation was interrupted after Apply
+
+Use this read-only procedure for a staged assistant `create_event` when
+the worker stopped before recording its result. **Do not click Apply or
+Reject again, recreate the event in another chat, or replay the request.**
+First establish that the worker is gone. If it might still be active,
+wait and check the original conversation again.
+
+1. Identify the original conversation, message and action in your private
+   incident record. With existing read-only access, use this parameterized
+   query, binding those three IDs in order. Keep event details private.
+
+   ```sql
+   SELECT a.id, a.tool_use_id, a.status, a.resolved_at,
+          a.result_jsonb IS NULL AS missing_result, c.state
+     FROM ai_pending_action a
+     JOIN ai_conversation c ON c.id = a.conversation_id
+    WHERE a.conversation_id = $1 AND a.message_id = $2
+      AND a.id = $3 AND a.tool_name = 'create_event';
+   ```
+
+2. Continue only for one matching row with `applied` and a SQL NULL result.
+   This records the claim. The external write could have succeeded even
+   if the audit is empty. A completed result, missing row, different state
+   or uncertain identity needs separate investigation.
+3. On the original account and calendar, inspect the event read-only.
+   Compare its provider ID to an existing provider receipt or the target
+   event ID of a matching `ai` / `create` audit entry if available. Check
+   the original times, time zone and requested fields. The private
+   `skulidManaged=1` and `skulidAiSession` tags identify a managed event
+   and conversation. Multiple actions can share both tags and the same
+   event details. A matching title or time alone cannot identify a write.
+4. Record the UTC observation, original IDs, evidence references and any
+   verified provider event ID in the restricted incident record. Keep
+   **event exists** separate from **this action created it**. Without
+   evidence uniquely linking the two, leave attribution unresolved.
+   No match, conflicting evidence or multiple candidates also remain
+   unresolved. Missing evidence never authorizes a retry.
+5. Preserve the claim, conversation and audit in every case. There is
+   no supported way to finalize an orphaned claim from this observation.
+   Leave that conversation on hold and escalate the incident to the
+   owner. Do not manufacture a tool result, clear the claim, delete the
+   event or resume the interrupted turn. Use a fresh conversation for
+   unrelated work only.
