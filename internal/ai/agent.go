@@ -168,6 +168,11 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	if apply {
 		tb := NewToolbox(a.accounts, a.calendars, a.audit, a.tasks, a.taskChunks, a.habits, a.occurrences, a.scheduler, a.clientFor, action.ConversationID)
 		resultStr, err := tb.Execute(ctx, action.ToolName, action.ToolInput)
+		if errors.Is(err, errInsertUnconfirmed) {
+			// Keep the original claim without a result. Even when the
+			// last sibling finishes, no turn can stage a replacement.
+			return errInsertUnconfirmed
+		}
 		isError := err != nil
 		if err != nil {
 			resultStr = err.Error()
