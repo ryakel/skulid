@@ -141,3 +141,74 @@ func TestOwnerEmailRollback(t *testing.T) {
 		t.Fatal("partial claim after email failure")
 	}
 }
+
+// wiki/Security-Model.md#tofu assigns ownership on the first completed
+// Google OAuth login. Incomplete identity data cannot reserve that slot.
+func TestIncompleteOwnerIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, sub, email string }{
+		{"empty subject", "", "person@example.invalid"},
+		{"empty email", "person", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool := dbtest.New(t)
+			settings := db.NewSettingRepo(pool)
+			owner := auth.NewTOFU(settings)
+			accounts := db.NewAccountRepo(pool)
+			assertUnclaimed := func() {
+				t.Helper()
+				for _, key := range []string{db.SettingOwnerGoogleSub, db.SettingOwnerEmail} {
+					if _, found, err := settings.Get(ctx, key); err != nil || found {
+						t.Fatalf("expected no %s setting, found=%v err=%v", key, found, err)
+					}
+				}
+				if rows, err := accounts.List(ctx); err != nil || len(rows) != 0 {
+					t.Fatalf("expected no accounts, got %d err=%v", len(rows), err)
+				}
+			}
+
+			// Exercise the provider response and callback with real flow cookies.
+			google := fakeGoogle(t, tc.sub, tc.email)
+			const callback = "https://fixture.invalid/auth/google/callback"
+			provider := auth.NewOAuthProvider("fixture", rand.Text(), callback)
+			provider.Config().Endpoint = oauth2.Endpoint{TokenURL: google.URL + "/token", AuthStyle: oauth2.AuthStyleInParams}
+			provider.UserInfoURL = google.URL + "/userinfo"
+			server := &Server{
+				OAuth: provider, TOFU: owner, Accounts: accounts,
+				Sessions: auth.NewSessionManager([]byte(rand.Text()), true),
+				Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			start := httptest.NewRecorder()
+			link := provider.StartFlow(start, true, auth.FlowOptions{Intent: auth.IntentLogin})
+			login, err := http.NewRequest(http.MethodGet, link, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, callback+"?code=c&state="+login.URL.Query().Get("state"), nil)
+			for _, cookie := range start.Result().Cookies() {
+				req.AddCookie(cookie)
+			}
+			rec := httptest.NewRecorder()
+			server.handleAuthCallback(rec, req)
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login?error=userinfo" {
+				t.Fatalf("expected userinfo rejection, got status %d", rec.Code)
+			}
+			for _, cookie := range rec.Result().Cookies() {
+				if cookie.Name == "skulid_session" && cookie.Value != "" {
+					t.Fatal("session issued for incomplete identity")
+				}
+			}
+			assertUnclaimed()
+
+			// The callback rejects missing fields before Claim, so also exercise
+			// the independent check on callers that invoke Claim directly.
+			if err := owner.Claim(ctx, tc.sub, tc.email); err == nil {
+				t.Fatal("incomplete claim accepted")
+			}
+			assertUnclaimed()
+			if err := owner.Claim(ctx, "valid-owner", "valid@example.invalid"); err != nil {
+				t.Fatalf("valid first claim failed: %v", err)
+			}
+		})
+	}
+}
