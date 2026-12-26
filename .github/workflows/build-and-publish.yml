@@ -153,8 +153,10 @@ jobs:
             echo "is_tag_push=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Compute release version
-        id: bump
+      # Type overrides can hide BREAKING CHANGE footers. Compare both
+      # dry runs on one baseline before any image, tag or release write.
+      - name: Calculate release with project rules
+        id: project_bump
         if: |
           github.event_name == 'push' &&
           github.ref == 'refs/heads/main'
@@ -172,6 +174,75 @@ jobs:
             fix:patch
 
           dry_run: true
+
+      - name: Calculate release with conventional rules
+        id: conventional_bump
+        if: |
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main'
+        uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch
+          release_branches: main
+          dry_run: true
+
+      - name: Compute release version
+        id: bump
+        if: |
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main'
+        env:
+          PROJECT_PREVIOUS_TAG: ${{ steps.project_bump.outputs.previous_tag }}
+          PROJECT_PREVIOUS_VERSION: ${{ steps.project_bump.outputs.previous_version }}
+          PROJECT_NEW_VERSION: ${{ steps.project_bump.outputs.new_version }}
+          PROJECT_NEW_TAG: ${{ steps.project_bump.outputs.new_tag }}
+          PROJECT_TYPE: ${{ steps.project_bump.outputs.release_type }}
+          PROJECT_PRERELEASE: ${{ steps.project_bump.outputs.prerelease }}
+          PROJECT_HAS_NOTES: ${{ steps.project_bump.outputs.changelog != '' }}
+          CONVENTIONAL_PREVIOUS_TAG: ${{ steps.conventional_bump.outputs.previous_tag }}
+          CONVENTIONAL_PREVIOUS_VERSION: ${{ steps.conventional_bump.outputs.previous_version }}
+          CONVENTIONAL_NEW_VERSION: ${{ steps.conventional_bump.outputs.new_version }}
+          CONVENTIONAL_NEW_TAG: ${{ steps.conventional_bump.outputs.new_tag }}
+          CONVENTIONAL_TYPE: ${{ steps.conventional_bump.outputs.release_type }}
+          CONVENTIONAL_PRERELEASE: ${{ steps.conventional_bump.outputs.prerelease }}
+          CONVENTIONAL_HAS_NOTES: ${{ steps.conventional_bump.outputs.changelog != '' }}
+        shell: python
+        run: |
+          import os
+          import re
+          import sys
+
+          def require(ok):
+              if not ok:
+                  sys.exit("::error::Missing, invalid or inconsistent release results. Publication stopped.")
+
+          def version(prefix):
+              value = os.environ[prefix + "_VERSION"]
+              number = r"(?:0|[1-9][0-9]*)"
+              require(re.fullmatch(rf"{number}\.{number}\.{number}", value))
+              require(os.environ[prefix + "_TAG"] == "v" + value)
+              return tuple(map(int, value.split(".")))
+
+          def candidate(source):
+              previous = version(source + "_PREVIOUS")
+              new = version(source + "_NEW")
+              major, minor, patch = previous
+              increments = {"major": (major + 1, 0, 0), "minor": (major, minor + 1, 0),
+                            "patch": (major, minor, patch + 1)}
+              require(increments.get(os.environ[source + "_TYPE"]) == new)
+              require(os.environ[source + "_PRERELEASE"] == "false")
+              require(os.environ[source + "_HAS_NOTES"] == "true")
+              return previous, new
+
+          project_base, project = candidate("PROJECT")
+          conventional_base, conventional = candidate("CONVENTIONAL")
+          # Both tags must be exactly "v" plus the same canonical version.
+          require(project_base == conventional_base)
+          winner = "CONVENTIONAL" if conventional > project else "PROJECT"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("new_tag=" + os.environ[winner + "_NEW_TAG"], file=out)
+              print("notes_step=" + winner.lower() + "_bump", file=out)
 
       - name: Connect to the private registry over Tailscale
         if: |
@@ -329,4 +400,4 @@ jobs:
         with:
           tag: ${{ steps.bump.outputs.new_tag }}
           name: ${{ steps.bump.outputs.new_tag }}
-          body: ${{ steps.bump.outputs.changelog }}
+          body: ${{ steps[steps.bump.outputs.notes_step].outputs.changelog }}
