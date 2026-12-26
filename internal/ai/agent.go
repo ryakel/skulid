@@ -125,6 +125,9 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	if action == nil {
 		return errors.New("action not found")
 	}
+	if action.Status == db.PendingStatusLegacy {
+		return errors.New("pre-upgrade action held. Do not repeat it. Please reconcile the original request and external outcome")
+	}
 	status := db.PendingStatusRejected
 	if apply {
 		status = db.PendingStatusApplied

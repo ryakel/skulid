@@ -15,6 +15,9 @@
   {{end}}
 </div>
 
+{{if eq .Conversation.State "reconciliation_required"}}
+<p role="alert">A pre-upgrade action has an unknown outcome. Check the original request and external records. Do not repeat it.</p>
+{{end}}
 {{if .Pending}}
 <h2>Pending actions</h2>
 <p class="muted">The assistant proposed these. Nothing happens until you Apply.</p>

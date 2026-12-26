@@ -94,7 +94,10 @@ func runApply(t *testing.T, failures int, malformed bool) {
 	if malformed {
 		// A historical result without is_error cannot be combined. Do
 		// not discard a newer confirmed provider effect on its account.
-		_, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',
+		if ok, err := pending.Claim(ctx, rows[1].ID, db.PendingStatusApplied); err != nil || !ok {
+			t.Fatalf("claim: %v", err)
+		}
+		_, err := pool.Exec(ctx, `UPDATE ai_pending_action SET
             result_jsonb='{"content":"legacy"}'::jsonb WHERE id=$1`, rows[1].ID)
 		if err != nil {
 			t.Fatal(err)

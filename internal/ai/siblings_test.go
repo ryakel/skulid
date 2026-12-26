@@ -370,7 +370,10 @@ func checkLegacyResult(t *testing.T, raw string) {
 	a, mock, conv, ids := stagedPair(t, pool)
 	ctx := t.Context()
 	// A malformed stored result differs from the SQL NULL of an in-flight claim.
-	if _, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',result_jsonb=$2::jsonb WHERE id=$1`, ids[0], raw); err != nil {
+	if ok, err := a.pending.Claim(ctx, ids[0], db.PendingStatusApplied); err != nil || !ok {
+		t.Fatalf("claim: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE ai_pending_action SET result_jsonb=$2::jsonb WHERE id=$1`, ids[0], raw); err != nil {
 		t.Fatal(err)
 	}
 	before, getErr := a.pending.Get(ctx, ids[0])

@@ -322,3 +322,42 @@ wait and check the original conversation again.
    owner. Do not manufacture a tool result, clear the claim, delete the
    event or resume the interrupted turn. Use a fresh conversation for
    unrelated work only.
+
+## Upgrading the assistant claim protocol (migration 0017)
+
+Schedule a maintenance window. Take a verified backup, pause incoming
+requests, drain in-flight calendar and model work, then stop **every**
+old app replica and disable automatic restarts. Confirm the old processes
+are gone before starting one new instance. Do not perform a rolling
+upgrade. A worker that already loaded an action can still write to Google
+without another database query. The migration checks for other same-role
+connections, but it cannot see disconnected workers. If it refuses to run,
+identify the remaining clients and wait for a clean shutdown.
+
+Check that migration 0017 succeeded and inspect the held conversations
+before resuming traffic. This query contains no event details.
+
+```sql
+SELECT c.id AS conversation, a.message_id, a.id AS action, a.status
+FROM ai_conversation c JOIN ai_pending_action a ON a.conversation_id=c.id
+WHERE c.upgrade_hold ORDER BY c.id, a.id;
+```
+
+The old app could make a write before changing a pending row. Those
+rows become `legacy_pending` and stay ineligible for both Apply and
+Reject. The upgrade also flags conversations with missing or malformed
+recorded results. Check all siblings, even those showing an existing
+decision. A missing row cannot be reconstructed from this report.
+Reconcile the original request with external evidence as described
+above. Preserve private evidence before normal retention or explicit
+deletion removes it. A hold does not extend the retention period.
+There is no automatic release or supported reset. Use a separate
+conversation for unrelated work.
+
+For application rollback, drain and stop every new instance first. Keep
+schema 0017 installed. Start the previous application with the assistant
+disabled (unset `ANTHROPIC_API_KEY`). Check health and confirm assistant
+routes are unavailable. Keep it disabled until the corrected version is
+running. Never restore an older snapshot to make a card actionable.
+Schema downgrade refuses held or unresolved work. A code rollback does
+not reverse external changes or suspend normal retention.

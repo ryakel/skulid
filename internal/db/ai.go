@@ -22,7 +22,8 @@ const (
 
 // AIPendingAction statuses.
 const (
-	PendingStatusPending  = "pending"
+	PendingStatusPending  = "pending_v2"
+	PendingStatusLegacy   = "legacy_pending"
 	PendingStatusApplied  = "applied"
 	PendingStatusRejected = "rejected"
 )
@@ -79,7 +80,7 @@ func (r *AIConversationRepo) Create(ctx context.Context, title string) (int64, e
 
 func (r *AIConversationRepo) Get(ctx context.Context, id int64) (*AIConversation, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT id, title, state, created_at, updated_at
+		SELECT id, title, CASE WHEN upgrade_hold THEN 'reconciliation_required' ELSE state END, created_at, updated_at
 		FROM ai_conversation WHERE id = $1`, id)
 	var c AIConversation
 	if err := row.Scan(&c.ID, &c.Title, &c.State, &c.CreatedAt, &c.UpdatedAt); err != nil {
@@ -93,7 +94,7 @@ func (r *AIConversationRepo) Get(ctx context.Context, id int64) (*AIConversation
 
 func (r *AIConversationRepo) List(ctx context.Context, limit int) ([]AIConversation, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, title, state, created_at, updated_at
+		SELECT id, title, CASE WHEN upgrade_hold THEN 'reconciliation_required' ELSE state END, created_at, updated_at
 		FROM ai_conversation ORDER BY updated_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -193,7 +194,7 @@ func (r *AIPendingActionRepo) Insert(ctx context.Context, p *AIPendingAction) (i
 	var id int64
 	err := r.pool.QueryRow(ctx, `
 		INSERT INTO ai_pending_action (conversation_id, message_id, tool_use_id, tool_name, tool_input_jsonb, status)
-		VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING id`,
+		VALUES ($1, $2, $3, $4, $5, 'pending_v2') RETURNING id`,
 		p.ConversationID, p.MessageID, p.ToolUseID, p.ToolName, p.ToolInput).Scan(&id)
 	return id, err
 }
@@ -230,7 +231,8 @@ func (r *AIPendingActionRepo) ListPendingByConversation(ctx context.Context, con
 		SELECT id, conversation_id, message_id, tool_use_id, tool_name, tool_input_jsonb,
 		       status, result_jsonb, created_at, resolved_at
 		FROM ai_pending_action
-		WHERE conversation_id = $1 AND status = 'pending'
+		WHERE conversation_id = $1 AND status = 'pending_v2'
+          AND NOT EXISTS (SELECT FROM ai_conversation WHERE id=$1 AND upgrade_hold)
 		ORDER BY created_at, id`, convID)
 	if err != nil {
 		return nil, err
@@ -263,7 +265,8 @@ func (r *AIPendingActionRepo) ListForMessage(ctx context.Context, messageID int6
 func (r *AIPendingActionRepo) Claim(ctx context.Context, id int64, status string) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE ai_pending_action SET status = $2, resolved_at = NOW()
-		WHERE id = $1 AND status = 'pending' AND result_jsonb IS NULL`, id, status)
+		WHERE id = $1 AND status = 'pending_v2' AND result_jsonb IS NULL
+          AND NOT EXISTS (SELECT FROM ai_conversation c WHERE c.id=ai_pending_action.conversation_id AND c.upgrade_hold)`, id, status)
 	if err != nil {
 		return false, err
 	}
@@ -407,6 +410,7 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
             UPDATE ai_pending_action SET result_jsonb = $5, resolved_at = NOW()
             WHERE id = $1 AND conversation_id = $2 AND message_id = $3 AND status = $4
               AND result_jsonb IS NULL AND jsonb_typeof($5::jsonb) = 'object'
+              AND NOT EXISTS (SELECT FROM ai_conversation WHERE id=$2 AND upgrade_hold)
               AND tool_use_id=$6 AND tool_name=$7 AND tool_input_jsonb=$8::jsonb`,
 			action.ID, action.ConversationID, action.MessageID, status, result,
 			action.ToolUseID, action.ToolName, action.ToolInput)
