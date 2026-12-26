@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -22,17 +23,23 @@ import (
 // returning whichever Google account the test says signed in.
 func fakeGoogle(t *testing.T, sub, email string) *httptest.Server {
 	t.Helper()
+	access, refresh := rand.Text(), rand.Text()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  "access",
-			"refresh_token": "refresh",
+			"access_token":  access,
+			"refresh_token": refresh,
 			"token_type":    "Bearer",
 			"expires_in":    3600,
 		})
 	})
-	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+access {
+			t.Error("userinfo did not receive the access token issued by this fixture")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"sub": sub, "email": email})
 	})
@@ -57,7 +64,7 @@ func TestLoginCallbackStoresNothingForNonOwner(t *testing.T) {
 	}
 
 	google := fakeGoogle(t, "stranger-sub", "stranger@example.com")
-	provider := auth.NewOAuthProvider("client", "secret", "http://skulid.test/auth/google/callback")
+	provider := auth.NewOAuthProvider("client", rand.Text(), "http://skulid.test/auth/google/callback")
 	provider.Config().Endpoint = oauth2.Endpoint{TokenURL: google.URL + "/token", AuthStyle: oauth2.AuthStyleInParams}
 	provider.UserInfoURL = google.URL + "/userinfo"
 
@@ -69,7 +76,7 @@ func TestLoginCallbackStoresNothingForNonOwner(t *testing.T) {
 	s := &Server{
 		Cfg:      &config.Config{ExternalURL: "http://skulid.test"},
 		Sealer:   sealer,
-		Sessions: auth.NewSessionManager([]byte("session-secret"), false),
+		Sessions: auth.NewSessionManager([]byte(rand.Text()), false),
 		OAuth:    provider,
 		TOFU:     auth.NewTOFU(settings),
 		Settings: settings,
@@ -100,7 +107,7 @@ func TestLoginCallbackStoresNothingForNonOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(stored) != 0 {
-		t.Fatalf("non-owner login stored %d account row(s): %+v", len(stored), stored)
+		t.Fatalf("non-owner login stored %d account row(s)", len(stored))
 	}
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == "skulid_session" && c.Value != "" {
