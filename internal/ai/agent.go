@@ -127,7 +127,19 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 		return err
 	}
 	if !claimed {
-		return errors.New("action already resolved")
+		// A newer attempt may have won after Get. Never rerun its effect,
+		// including after a restart with no durable result.
+		current, err := a.pending.Get(ctx, actionID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return errors.New("action not found")
+		}
+		if len(current.Result) == 0 {
+			return errors.New("action already claimed. If no longer running, reconcile the external outcome before taking further action")
+		}
+		return errors.New("action already resolved. Check the conversation before taking further action")
 	}
 
 	var resultJSON json.RawMessage
@@ -142,59 +154,48 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 			"content":  resultStr,
 			"is_error": isError,
 		})
-		if err := a.pending.Resolve(ctx, actionID, db.PendingStatusApplied, resultJSON); err != nil {
-			return err
-		}
 	} else {
 		resultJSON, _ = json.Marshal(map[string]any{
 			"content":  "User rejected this action; do not retry without further instruction.",
 			"is_error": true,
 		})
-		if err := a.pending.Resolve(ctx, actionID, db.PendingStatusRejected, resultJSON); err != nil {
-			return err
-		}
 	}
-
-	// If there are still pending actions for this assistant turn, just wait.
-	siblings, err := a.pending.ListForMessage(ctx, action.MessageID)
+	// Execution is outside the transaction. Only the caller that durably
+	// appends the combined tool results may request the next model turn.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ready, err := a.pending.Finalize(finish, action, status, resultJSON, combinedResults)
+	cancel()
 	if err != nil {
-		return err
+		return fmt.Errorf("action claimed. Reconcile the saved result before proceeding: %w", err)
 	}
-	for _, s := range siblings {
-		if s.Status == db.PendingStatusPending {
-			return nil
-		}
+	if !ready {
+		return nil
 	}
 
-	// All siblings resolved — synthesize the user message that carries every
-	// tool_result back to the model, then continue the loop.
+	// The original caller may already be gone. Once the combined reply
+	// commits, give its sole continuation a bounded turn of its own. Never
+	// repeat dispatch or assume an interrupted provider call did not run.
+	next, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer stop()
+	if err := a.advance(next, action.ConversationID); err != nil {
+		return fmt.Errorf("results recorded. Check the conversation before continuing: %w", err)
+	}
+	return nil
+}
+
+func combinedResults(siblings []db.AIPendingAction) (json.RawMessage, error) {
 	results := make([]ContentBlock, 0, len(siblings))
 	for _, s := range siblings {
 		var r struct {
-			Content string `json:"content"`
-			IsError bool   `json:"is_error"`
+			Content *string `json:"content"`
+			IsError *bool   `json:"is_error"`
 		}
-		_ = json.Unmarshal(s.Result, &r)
-		results = append(results, ContentBlock{
-			Type:      "tool_result",
-			ToolUseID: s.ToolUseID,
-			Content:   r.Content,
-			IsError:   r.IsError,
-		})
+		if err := json.Unmarshal(s.Result, &r); err != nil || r.Content == nil || r.IsError == nil {
+			return nil, fmt.Errorf("invalid stored tool result for action %d", s.ID)
+		}
+		results = append(results, ContentBlock{Type: "tool_result", ToolUseID: s.ToolUseID, Content: *r.Content, IsError: *r.IsError})
 	}
-	contentJSON, err := json.Marshal(results)
-	if err != nil {
-		return err
-	}
-	if _, err := a.messages.Insert(ctx, &db.AIMessage{
-		ConversationID: action.ConversationID,
-		Role:           db.RoleUser,
-		Content:        contentJSON,
-	}); err != nil {
-		return err
-	}
-	_ = a.conversations.SetState(ctx, action.ConversationID, db.ConvStateIdle)
-	return a.advance(ctx, action.ConversationID)
+	return json.Marshal(results)
 }
 
 // advance runs the model + auto-tool loop until the conversation reaches a
@@ -241,20 +242,13 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 		}
 
 		tb := NewToolbox(a.accounts, a.calendars, a.audit, a.tasks, a.taskChunks, a.habits, a.occurrences, a.scheduler, a.clientFor, convID)
-		var stagedAny bool
+		var staged []db.AIPendingAction
 		results := make([]ContentBlock, 0, len(toolUses))
 		for _, tu := range toolUses {
 			if IsWrite(tu.Name) {
-				if _, err := a.pending.Insert(ctx, &db.AIPendingAction{
-					ConversationID: convID,
-					MessageID:      assistantMsgID,
-					ToolUseID:      tu.ID,
-					ToolName:       tu.Name,
-					ToolInput:      tu.Input,
-				}); err != nil {
-					return err
-				}
-				stagedAny = true
+				staged = append(staged, db.AIPendingAction{
+					ToolUseID: tu.ID, ToolName: tu.Name, ToolInput: tu.Input, Status: db.PendingStatusPending,
+				})
 				continue
 			}
 			out, err := tb.Execute(ctx, tu.Name, tu.Input)
@@ -266,7 +260,7 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 			})
 		}
 
-		if stagedAny {
+		if len(staged) > 0 {
 			// We must not call the API again until the user resolves writes; any
 			// read tool_results computed in this same turn ride alongside as
 			// pre-resolved pending actions so the eventual replay assembles them
@@ -276,17 +270,11 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 					"content":  r.Content,
 					"is_error": r.IsError,
 				})
-				if _, err := a.pending.InsertResolved(ctx, &db.AIPendingAction{
-					ConversationID: convID,
-					MessageID:      assistantMsgID,
-					ToolUseID:      r.ToolUseID,
-					ToolName:       "_auto_executed",
-				}, db.PendingStatusApplied, resultJSON); err != nil {
-					return err
-				}
+				staged = append(staged, db.AIPendingAction{
+					ToolUseID: r.ToolUseID, ToolName: "_auto_executed", Status: db.PendingStatusApplied, Result: resultJSON,
+				})
 			}
-			_ = a.conversations.SetState(ctx, convID, db.ConvStateAwaitingConfirmation)
-			return nil
+			return a.pending.StageTurn(ctx, convID, assistantMsgID, staged)
 		}
 
 		// Pure read iteration — feed results back as a new user message and loop.

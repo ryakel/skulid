@@ -267,14 +267,119 @@ func (r *AIPendingActionRepo) Claim(ctx context.Context, id int64, status string
 	return tag.RowsAffected() == 1, nil
 }
 
-func (r *AIPendingActionRepo) Resolve(ctx context.Context, id int64, status string, result json.RawMessage) error {
-	if len(result) == 0 {
-		result = json.RawMessage(`null`)
+func lockAssistantMessage(ctx context.Context, tx pgx.Tx, msgID, convID int64) error {
+	var id int64
+	return tx.QueryRow(ctx, `
+        SELECT id FROM ai_message
+        WHERE id = $1 AND conversation_id = $2 AND role = 'assistant'
+        FOR UPDATE`, msgID, convID).Scan(&id)
+}
+
+// StageTurn publishes the entire sibling set and the confirmation state
+// atomically. An early click cannot observe only the first action.
+func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64, actions []AIPendingAction) error {
+	return pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if err := lockAssistantMessage(ctx, tx, msgID, convID); err != nil {
+			return err
+		}
+		var existing bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ai_pending_action WHERE message_id=$1)`, msgID).Scan(&existing); err != nil {
+			return err
+		}
+		if existing {
+			return errors.New("turn already staged")
+		}
+		seen := make(map[string]bool, len(actions))
+		hasPending := false
+		for _, a := range actions {
+			if a.ToolUseID == "" || seen[a.ToolUseID] {
+				return errors.New("invalid tool id")
+			}
+			seen[a.ToolUseID] = true
+			if len(a.ToolInput) == 0 {
+				a.ToolInput = json.RawMessage(`{}`)
+			}
+			if a.Status == PendingStatusPending && a.Result == nil {
+				hasPending = true
+			} else if a.Status != PendingStatusApplied || len(a.Result) == 0 {
+				return errors.New("invalid staged action")
+			}
+			if _, err := tx.Exec(ctx, `
+                INSERT INTO ai_pending_action
+                    (conversation_id, message_id, tool_use_id, tool_name, tool_input_jsonb, status, result_jsonb, resolved_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $6 = 'applied' THEN NOW() END)`,
+				convID, msgID, a.ToolUseID, a.ToolName, a.ToolInput, a.Status, a.Result); err != nil {
+				return err
+			}
+		}
+		if !hasPending {
+			return errors.New("missing pending action")
+		}
+		_, err := tx.Exec(ctx, `UPDATE ai_conversation SET state=$2,updated_at=NOW() WHERE id=$1`, convID, ConvStateAwaitingConfirmation)
+		return err
+	})
+}
+
+// Finalize stores one claimed result. An applied/rejected claim with SQL NULL
+// result is still in progress. Serialize sibling finalizers on their assistant
+// message, then use a fresh READ COMMITTED snapshot for the sibling query.
+// No external tool or provider I/O occurs under the lock.
+func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAction, status string, result json.RawMessage, assemble func([]AIPendingAction) (json.RawMessage, error)) (bool, error) {
+	if status != PendingStatusApplied && status != PendingStatusRejected || len(result) == 0 {
+		return false, errors.New("invalid action result")
 	}
-	_, err := r.pool.Exec(ctx, `
-		UPDATE ai_pending_action SET status = $2, result_jsonb = $3, resolved_at = NOW()
-		WHERE id = $1`, id, status, result)
-	return err
+	ready := false
+	err := pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if err := lockAssistantMessage(ctx, tx, action.MessageID, action.ConversationID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+            UPDATE ai_pending_action SET result_jsonb = $5, resolved_at = NOW()
+            WHERE id = $1 AND conversation_id = $2 AND message_id = $3 AND status = $4
+              AND result_jsonb IS NULL AND jsonb_typeof($5::jsonb) = 'object'`,
+			action.ID, action.ConversationID, action.MessageID, status, result)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("action not claimed or already finalized")
+		}
+		rows, err := tx.Query(ctx, `
+            SELECT id, conversation_id, message_id, tool_use_id, tool_name, tool_input_jsonb,
+                   status, result_jsonb, created_at, resolved_at
+            FROM ai_pending_action WHERE message_id = $1 ORDER BY created_at, id`, action.MessageID)
+		if err != nil {
+			return err
+		}
+		siblings, err := collectPendingActions(rows)
+		if err != nil {
+			return err
+		}
+		for _, s := range siblings {
+			if s.ConversationID != action.ConversationID {
+				return errors.New("mismatched action conversation")
+			}
+			if s.Status == PendingStatusPending || len(s.Result) == 0 {
+				return nil
+			}
+			if s.Status != PendingStatusApplied && s.Status != PendingStatusRejected {
+				return errors.New("unexpected action state")
+			}
+		}
+		content, err := assemble(siblings)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO ai_message(conversation_id,role,content_jsonb) VALUES($1,$2,$3)`, action.ConversationID, RoleUser, content); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE ai_conversation SET state=$2, updated_at=NOW() WHERE id=$1`, action.ConversationID, ConvStateThinking); err != nil {
+			return err
+		}
+		ready = true
+		return nil
+	})
+	return ready && err == nil, err
 }
 
 func collectPendingActions(rows pgx.Rows) ([]AIPendingAction, error) {
