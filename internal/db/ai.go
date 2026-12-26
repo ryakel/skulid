@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -269,20 +270,55 @@ func (r *AIPendingActionRepo) Claim(ctx context.Context, id int64, status string
 	return tag.RowsAffected() == 1, nil
 }
 
-func lockAssistantMessage(ctx context.Context, tx pgx.Tx, msgID, convID int64) error {
-	var id int64
-	return tx.QueryRow(ctx, `
-        SELECT id FROM ai_message
+func lockAssistantMessage(ctx context.Context, tx pgx.Tx, msgID, convID int64) (json.RawMessage, error) {
+	var content json.RawMessage
+	err := tx.QueryRow(ctx, `
+        SELECT content_jsonb FROM ai_message
         WHERE id = $1 AND conversation_id = $2 AND role = 'assistant'
-        FOR UPDATE`, msgID, convID).Scan(&id)
+        FOR UPDATE`, msgID, convID).Scan(&content)
+	return content, err
+}
+
+// Legacy staging could stop between inserts. Compare the exact set rather
+// than its size or order: completed reads are staged after the writes.
+func coversToolCalls(content json.RawMessage, actions []AIPendingAction) bool {
+	var blocks []map[string]json.RawMessage
+	if len(actions) == 0 || json.Unmarshal(content, &blocks) != nil {
+		return false
+	}
+	expected := make(map[string]bool, len(actions))
+	for _, block := range blocks {
+		var kind, id string
+		if json.Unmarshal(block["type"], &kind) != nil || strings.TrimSpace(kind) == "" {
+			return false
+		}
+		if kind != "tool_use" {
+			continue
+		}
+		if json.Unmarshal(block["id"], &id) != nil || strings.TrimSpace(id) == "" || expected[id] {
+			return false
+		}
+		expected[id] = true
+	}
+	for _, action := range actions {
+		if !expected[action.ToolUseID] {
+			return false
+		}
+		delete(expected, action.ToolUseID)
+	}
+	return len(expected) == 0
 }
 
 // StageTurn publishes the entire sibling set and the confirmation state
 // atomically. An early click cannot observe only the first action.
 func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64, actions []AIPendingAction) error {
 	return pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if err := lockAssistantMessage(ctx, tx, msgID, convID); err != nil {
+		assistant, err := lockAssistantMessage(ctx, tx, msgID, convID)
+		if err != nil {
 			return err
+		}
+		if !coversToolCalls(assistant, actions) {
+			return errors.New("staged actions do not match assistant tool calls")
 		}
 		var existing bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ai_pending_action WHERE message_id=$1)`, msgID).Scan(&existing); err != nil {
@@ -291,13 +327,9 @@ func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64
 		if existing {
 			return errors.New("turn already staged")
 		}
-		seen := make(map[string]bool, len(actions))
+
 		hasPending := false
 		for _, a := range actions {
-			if a.ToolUseID == "" || seen[a.ToolUseID] {
-				return errors.New("invalid tool id")
-			}
-			seen[a.ToolUseID] = true
 			if len(a.ToolInput) == 0 {
 				a.ToolInput = json.RawMessage(`{}`)
 			}
@@ -317,7 +349,7 @@ func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64
 		if !hasPending {
 			return errors.New("missing pending action")
 		}
-		_, err := tx.Exec(ctx, `UPDATE ai_conversation SET state=$2,updated_at=NOW() WHERE id=$1`, convID, ConvStateAwaitingConfirmation)
+		_, err = tx.Exec(ctx, `UPDATE ai_conversation SET state=$2,updated_at=NOW() WHERE id=$1`, convID, ConvStateAwaitingConfirmation)
 		return err
 	})
 }
@@ -336,9 +368,9 @@ func DecodeToolResult(raw json.RawMessage) (string, bool, bool) {
 	return *content, *failed, true
 }
 
-// ErrLegacyResult means this result committed but a legacy sibling has
-// no usable outcome. It must not be synthesized or overwritten.
-var ErrLegacyResult = errors.New("result recorded. A legacy action lacks an outcome. Please reconcile it before continuing")
+// ErrLegacyResult means this result committed but the complete set of
+// tool results cannot be established. Never synthesize missing outcomes.
+var ErrLegacyResult = errors.New("result recorded. The turn has incomplete or inconsistent actions. Please reconcile it before continuing")
 
 // RetryFinalize covers transient persistence failures only. A retry must
 // still pass the original claim and SQL NULL guards, even after a lost ACK.
@@ -367,7 +399,8 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 	var reply json.RawMessage
 	ready, legacy := false, false
 	err := pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if err := lockAssistantMessage(ctx, tx, action.MessageID, action.ConversationID); err != nil {
+		assistant, err := lockAssistantMessage(ctx, tx, action.MessageID, action.ConversationID)
+		if err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `
@@ -394,10 +427,12 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 		if err != nil {
 			return err
 		}
+		// Commit the confirmed outcome even when the turn cannot continue.
+		legacy = !coversToolCalls(assistant, siblings)
 		waiting := false
 		for _, s := range siblings {
 			if s.ConversationID != action.ConversationID {
-				return errors.New("mismatched action conversation")
+				legacy = true
 			}
 			if len(s.Result) > 0 {
 				// Preserve this worker's known outcome, but never build a
@@ -411,7 +446,7 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 				continue
 			}
 			if s.Status != PendingStatusApplied && s.Status != PendingStatusRejected {
-				return errors.New("unexpected action state")
+				legacy = true
 			}
 		}
 		if waiting || legacy {

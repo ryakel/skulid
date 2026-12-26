@@ -89,6 +89,12 @@ func (a *Agent) SendUserMessage(ctx context.Context, convID int64, text string) 
 		return errors.New("conversation is awaiting confirmation; resolve pending actions first")
 	}
 
+	// A legacy worker could stop while staging siblings, leaving
+	// thinking durable. Match the UI and do not append into a busy turn.
+	if conv.State != db.ConvStateIdle {
+		return errors.New("conversation is busy. If the worker stopped, reconcile the interrupted turn before continuing")
+	}
+
 	content := []ContentBlock{{Type: "text", Text: text}}
 	contentJSON, err := json.Marshal(content)
 	if err != nil {
