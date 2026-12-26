@@ -363,6 +363,8 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 	if _, _, valid := DecodeToolResult(result); !valid || (status != PendingStatusApplied && status != PendingStatusRejected) {
 		return false, errors.New("invalid action result")
 	}
+	var replyID int64
+	var reply json.RawMessage
 	ready, legacy := false, false
 	err := pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := lockAssistantMessage(ctx, tx, action.MessageID, action.ConversationID); err != nil {
@@ -419,15 +421,52 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO ai_message(conversation_id,role,content_jsonb) VALUES($1,$2,$3)`, action.ConversationID, RoleUser, content); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO ai_message(conversation_id,role,content_jsonb)
+            VALUES($1,$2,$3) RETURNING id`, action.ConversationID, RoleUser, content).Scan(&replyID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE ai_conversation SET state=$2, updated_at=NOW() WHERE id=$1`, action.ConversationID, ConvStateThinking); err != nil {
 			return err
 		}
+		reply = content
 		ready = true
 		return nil
 	})
+	if err != nil && ready {
+		// Preserve the existing single CAS persistence retry for explicit
+		// transaction aborts. pgconn.SafeToRetry can also describe a
+		// closed connection *after* COMMIT, so require proof in that case.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			return false, err
+		}
+		// Only this worker knows the ID returned before COMMIT and has yet
+		// to dispatch its continuation. Never infer ownership from a later
+		// retry, another sibling's result or the thinking state alone.
+		verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		var confirmed bool
+		readErr := r.pool.QueryRow(verify, `
+           SELECT EXISTS (
+             SELECT 1 FROM ai_message m
+             JOIN ai_conversation c ON c.id=m.conversation_id
+             JOIN ai_pending_action a ON a.conversation_id=c.id
+             WHERE m.id=$1 AND c.id=$2 AND m.role=$3 AND m.content_jsonb=$4::jsonb
+               AND c.state=$5 AND c.updated_at=m.created_at
+               AND a.id=$6 AND a.message_id=$7 AND a.status=$8
+               AND a.result_jsonb=$9::jsonb AND a.resolved_at=m.created_at
+               AND a.tool_use_id=$10 AND a.tool_name=$11 AND a.tool_input_jsonb=$12::jsonb
+               AND NOT EXISTS (
+                 SELECT 1 FROM ai_message other WHERE other.conversation_id=c.id
+                 AND (other.id>m.id OR (other.created_at,other.id)>(m.created_at,m.id))
+               )
+           )`, replyID, action.ConversationID, RoleUser, reply, ConvStateThinking,
+			action.ID, action.MessageID, status, result, action.ToolUseID, action.ToolName, action.ToolInput).Scan(&confirmed)
+		if readErr != nil || !confirmed {
+			return false, errors.New("cannot confirm ownership of the committed reply")
+		}
+		return true, nil
+	}
 	if err == nil && legacy {
 		return false, ErrLegacyResult
 	}
