@@ -322,6 +322,20 @@ func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64
 	})
 }
 
+// DecodeToolResult is shared by storage and message assembly. A missing,
+// null or mistyped field cannot establish the outcome of a tool call.
+func DecodeToolResult(raw json.RawMessage) (string, bool, bool) {
+	var fields map[string]json.RawMessage
+	var content *string
+	var failed *bool
+	if json.Unmarshal(raw, &fields) != nil ||
+		json.Unmarshal(fields["content"], &content) != nil || content == nil ||
+		json.Unmarshal(fields["is_error"], &failed) != nil || failed == nil {
+		return "", false, false
+	}
+	return *content, *failed, true
+}
+
 // ErrLegacyResult means this result committed but a legacy sibling has
 // no usable outcome. It must not be synthesized or overwritten.
 var ErrLegacyResult = errors.New("result recorded. A legacy action lacks an outcome. Please reconcile it before continuing")
@@ -346,7 +360,7 @@ func RetryFinalize(err error) bool {
 // message, then use a fresh READ COMMITTED snapshot for the sibling query.
 // No external tool or provider I/O occurs under the lock.
 func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAction, status string, result json.RawMessage, assemble func([]AIPendingAction) (json.RawMessage, error)) (bool, error) {
-	if status != PendingStatusApplied && status != PendingStatusRejected || len(result) == 0 {
+	if _, _, valid := DecodeToolResult(result); !valid || (status != PendingStatusApplied && status != PendingStatusRejected) {
 		return false, errors.New("invalid action result")
 	}
 	ready, legacy := false, false
@@ -383,8 +397,12 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 			if s.ConversationID != action.ConversationID {
 				return errors.New("mismatched action conversation")
 			}
-			if string(s.Result) == "null" {
-				legacy = true
+			if len(s.Result) > 0 {
+				// Preserve this worker's known outcome, but never build a
+				// partial combined message or replace an unreadable sibling.
+				if _, _, ok := DecodeToolResult(s.Result); !ok {
+					legacy = true
+				}
 			}
 			if s.Status == PendingStatusPending || len(s.Result) == 0 {
 				waiting = true

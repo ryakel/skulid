@@ -47,11 +47,13 @@ func (c *gatedCalendar) InsertEvent(ctx context.Context, id string, event *gcal.
 	return &gcal.Event{Id: "fixture-event"}, nil
 }
 
-func TestApplyWhileInFlight(t *testing.T)      { runApply(t, 0) }
-func TestApplyAfterResultTimeout(t *testing.T) { runApply(t, 2) }
-func TestApplyTransientTimeout(t *testing.T)   { runApply(t, 1) }
+func TestApplyWhileInFlight(t *testing.T)      { runApply(t, 0, false) }
+func TestApplyAfterResultTimeout(t *testing.T) { runApply(t, 2, false) }
+func TestApplyTransientTimeout(t *testing.T)   { runApply(t, 1, false) }
 
-func runApply(t *testing.T, failures int) {
+func TestApplyWithMalformedSibling(t *testing.T) { runApply(t, 0, true) }
+
+func runApply(t *testing.T, failures int, malformed bool) {
 	failResult := failures == 2
 	t.Helper()
 	pool := dbtest.New(t)
@@ -89,6 +91,15 @@ func runApply(t *testing.T, failures int) {
 		t.Fatalf("staging: %d, %v", len(rows), err)
 	}
 	id := rows[0].ID
+	if malformed {
+		// A historical result without is_error cannot be combined. Do
+		// not discard a newer confirmed provider effect on its account.
+		_, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',
+            result_jsonb='{"content":"legacy"}'::jsonb WHERE id=$1`, rows[1].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if failures > 0 {
 		// Inject a statement cancellation only on finalization, after the
 		// external write and local audit. The claim must survive rollback.
@@ -169,6 +180,10 @@ func runApply(t *testing.T, failures int) {
 			t.Fatal(err)
 		}
 		want = "reconcile"
+	} else if malformed {
+		if out.Code != http.StatusInternalServerError || !strings.Contains(out.Body.String(), "result recorded") || !strings.Contains(out.Body.String(), "reconcile") {
+			t.Fatalf("missing reconciliation warning: %d %s", out.Code, out.Body)
+		}
 	} else if out.Code != http.StatusFound {
 		t.Fatalf("apply: %d %s", out.Code, out.Body)
 	}
@@ -183,6 +198,18 @@ func runApply(t *testing.T, failures int) {
 	for _, verb := range []string{"apply", "reject"} {
 		if out := post(after, "owner", verb); !strings.Contains(out.Body.String(), want) {
 			t.Fatalf("replayed %s: %d %s", verb, out.Code, out.Body)
+		}
+	}
+	if malformed {
+		var unchanged bool
+		err := pool.QueryRow(ctx, `SELECT result_jsonb='{"content":"legacy"}'::jsonb
+            FROM ai_pending_action WHERE id=$1`, rows[1].ID).Scan(&unchanged)
+		if err != nil || !unchanged {
+			t.Fatalf("altered sibling: %v", err)
+		}
+		current, err := conversations.Get(ctx, conv)
+		if err != nil || current == nil || current.State != db.ConvStateAwaitingConfirmation {
+			t.Fatal("advanced conversation with invalid sibling")
 		}
 	}
 	saved, err := pending.Get(ctx, id)

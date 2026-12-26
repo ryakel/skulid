@@ -357,12 +357,25 @@ func TestAdvanceFailsAfterCommit(t *testing.T) {
 }
 
 func TestLegacyNullIsNotAResult(t *testing.T) {
+	for _, raw := range []string{
+		`null`, `{"is_error": false}`, `{"content": "ok"}`, `{"content": 1, "is_error": false}`,
+		`{"content": "ok", "is_error": null}`, `[]`, `{"CONTENT":"no","is_error":false}`,
+	} {
+		t.Run(raw, func(t *testing.T) { checkLegacyResult(t, raw) })
+	}
+}
+
+func checkLegacyResult(t *testing.T, raw string) {
 	pool := dbtest.New(t)
 	a, mock, conv, ids := stagedPair(t, pool)
 	ctx := t.Context()
-	// A legacy JSON null is distinct from the SQL NULL of an in-flight claim.
-	if _, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',result_jsonb='null'::jsonb WHERE id=$1`, ids[0]); err != nil {
+	// A malformed stored result differs from the SQL NULL of an in-flight claim.
+	if _, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',result_jsonb=$2::jsonb WHERE id=$1`, ids[0], raw); err != nil {
 		t.Fatal(err)
+	}
+	before, getErr := a.pending.Get(ctx, ids[0])
+	if getErr != nil || before == nil {
+		t.Fatal("missing legacy fixture")
 	}
 	if err := a.ResolvePendingAction(ctx, ids[0], true); err == nil || !strings.Contains(err.Error(), "reconcile") {
 		t.Fatalf("legacy result: %v", err)
@@ -371,7 +384,7 @@ func TestLegacyNullIsNotAResult(t *testing.T) {
 		t.Fatalf("legacy sibling: %v", err)
 	}
 	legacy, err := a.pending.Get(ctx, ids[0])
-	if err != nil || legacy == nil || string(legacy.Result) != "null" {
+	if err != nil || legacy == nil || string(legacy.Result) != string(before.Result) {
 		t.Fatal("changed legacy data")
 	}
 	other, err := a.pending.Get(ctx, ids[1])
@@ -394,6 +407,10 @@ func TestFinalizeRequiresOriginalClaim(t *testing.T) {
 	}
 	if ok, err := a.pending.Claim(ctx, ids[0], db.PendingStatusApplied); !ok || err != nil {
 		t.Fatalf("claim: %v %v", ok, err)
+	}
+	malformed := json.RawMessage(`{"content":"missing error flag"}`)
+	if ready, err := a.pending.Finalize(ctx, action, db.PendingStatusApplied, malformed, combinedResults); ready || err == nil || db.RetryFinalize(err) {
+		t.Fatal("accepted or retried malformed new outcome")
 	}
 	result := json.RawMessage(`{"content":"provider confirmed","is_error":false}`)
 	for _, change := range []func(*db.AIPendingAction){

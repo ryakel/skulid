@@ -136,7 +136,7 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 		if current == nil {
 			return errors.New("action not found")
 		}
-		if string(current.Result) == "null" {
+		if _, _, ok := db.DecodeToolResult(current.Result); len(current.Result) > 0 && !ok {
 			return errors.New("legacy action outcome unknown. Please reconcile it before continuing")
 		}
 		if len(current.Result) == 0 {
@@ -200,14 +200,11 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 func combinedResults(siblings []db.AIPendingAction) (json.RawMessage, error) {
 	results := make([]ContentBlock, 0, len(siblings))
 	for _, s := range siblings {
-		var r struct {
-			Content *string `json:"content"`
-			IsError *bool   `json:"is_error"`
-		}
-		if err := json.Unmarshal(s.Result, &r); err != nil || r.Content == nil || r.IsError == nil {
+		content, failed, ok := db.DecodeToolResult(s.Result)
+		if !ok {
 			return nil, fmt.Errorf("invalid stored tool result for action %d", s.ID)
 		}
-		results = append(results, ContentBlock{Type: "tool_result", ToolUseID: s.ToolUseID, Content: *r.Content, IsError: *r.IsError})
+		results = append(results, ContentBlock{Type: "tool_result", ToolUseID: s.ToolUseID, Content: content, IsError: failed})
 	}
 	return json.Marshal(results)
 }
