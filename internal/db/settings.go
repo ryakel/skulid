@@ -57,3 +57,22 @@ func (r *SettingRepo) Set(ctx context.Context, key, value string) error {
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`, key, value)
 	return err
 }
+
+// ClaimOwner serializes first logins on the unique setting key. The email
+// commits together with the subject. A different subject cannot replace it.
+func (r *SettingRepo) ClaimOwner(ctx context.Context, sub, email string) (bool, error) {
+	var claimed bool
+	err := pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `INSERT INTO setting(key,value,updated_at) VALUES ($1,$2,NOW())
+ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value
+ WHERE setting.value=EXCLUDED.value`, SettingOwnerGoogleSub, sub)
+		if err != nil || tag.RowsAffected() != 1 {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO setting(key,value,updated_at) VALUES ($1,$2,NOW())
+ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()`, SettingOwnerEmail, email)
+		claimed = err == nil
+		return err
+	})
+	return claimed && err == nil, err
+}
