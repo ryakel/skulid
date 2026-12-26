@@ -192,7 +192,7 @@ jobs:
         if: |
           github.event_name == 'push' &&
           github.ref == 'refs/heads/main'
-        env:
+        env: &release_inputs
           PROJECT_PREVIOUS_TAG: ${{ steps.project_bump.outputs.previous_tag }}
           PROJECT_PREVIOUS_VERSION: ${{ steps.project_bump.outputs.previous_version }}
           PROJECT_NEW_VERSION: ${{ steps.project_bump.outputs.new_version }}
@@ -208,7 +208,7 @@ jobs:
           CONVENTIONAL_PRERELEASE: ${{ steps.conventional_bump.outputs.prerelease }}
           CONVENTIONAL_HAS_NOTES: ${{ steps.conventional_bump.outputs.changelog != '' }}
         shell: python
-        run: |
+        run: &release_selector |
           import os
           import re
           import sys
@@ -400,4 +400,79 @@ jobs:
         with:
           tag: ${{ steps.bump.outputs.new_tag }}
           name: ${{ steps.bump.outputs.new_tag }}
-          body: ${{ steps[steps.bump.outputs.notes_step].outputs.changelog }}
+          body: &release_notes ${{ steps[steps.bump.outputs.notes_step].outputs.changelog }}
+
+  release-rehearsal:
+    name: Release rehearsal (${{ matrix.scenario }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      matrix:
+        scenario: [project, conventional, skip, missing-notes, denied]
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      # Only synthetic outputs. No checkout, credentials or external writes.
+      - id: project_bump
+        env:
+          SOURCE: project
+        run: &fixture_bump |
+          if [[ "$SCENARIO" == skip ]]; then exit 0; fi
+          if [[ "$SOURCE" == project ]]; then
+            version=1.3.0; kind=minor
+          elif [[ "$SCENARIO" == conventional ]]; then
+            version=2.0.0; kind=major
+          else
+            version=1.2.4; kind=patch
+          fi
+          {
+            echo previous_tag=v1.2.3
+            echo previous_version=1.2.3
+            echo new_tag=v"$version"
+            echo new_version="$version"
+            echo release_type="$kind"
+            echo prerelease=false
+            if [[ "$SCENARIO" != missing-notes || "$SOURCE" != project ]]; then
+              printf 'changelog<<END\n%s notes\nv%s\nEND\n' "$SOURCE" "$version"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - id: conventional_bump
+        env:
+          SOURCE: conventional
+        run: *fixture_bump
+
+      - id: bump
+        continue-on-error: ${{ matrix.scenario == 'skip' || matrix.scenario == 'missing-notes' }}
+        env: *release_inputs
+        shell: python
+        run: *release_selector
+
+      - id: tag_stub
+        if: steps.bump.outcome == 'success'
+        continue-on-error: ${{ matrix.scenario == 'denied' }}
+        run: test "$SCENARIO" != denied
+
+      - id: release_stub
+        if: steps.tag_stub.outcome == 'success'
+        env:
+          TAG: ${{ steps.bump.outputs.new_tag }}
+          BODY: *release_notes
+        run: |
+          if [[ "$SCENARIO" == conventional ]]; then
+            [[ "$TAG" == v2.0.0 && "$BODY" == $'conventional notes\nv2.0.0' ]]
+          else
+            [[ "$TAG" == v1.3.0 && "$BODY" == $'project notes\nv1.3.0' ]]
+          fi
+
+      - name: Check expected outcomes
+        if: always()
+        env:
+          OUTCOMES: ${{ steps.bump.outcome }}/${{ steps.tag_stub.outcome }}/${{ steps.release_stub.outcome }}
+        run: |
+          case "$SCENARIO" in
+            skip|missing-notes) test "$OUTCOMES" = failure/skipped/skipped ;;
+            denied)             test "$OUTCOMES" = success/failure/skipped ;;
+            *)                  test "$OUTCOMES" = success/success/success ;;
+          esac
