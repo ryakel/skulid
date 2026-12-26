@@ -205,6 +205,20 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Ownership is settled before anything is stored. Upserting first would
+	// leave a stranger's account and tokens in the owner's instance even
+	// though their login is refused.
+	if intent == auth.IntentLogin {
+		if err := s.TOFU.Claim(ctx, info.Sub, info.Email); err != nil {
+			if errors.Is(err, auth.ErrOwnerMismatch) {
+				http.Redirect(w, r, "/login?error=mismatch", http.StatusFound)
+				return
+			}
+			http.Error(w, "claim error", http.StatusInternalServerError)
+			return
+		}
+	}
+
 	sealedRefresh, err := s.Sealer.Seal(tok.RefreshToken)
 	if err != nil {
 		s.Log.Error("seal refresh failed", "err", err)
@@ -226,14 +240,6 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if intent == auth.IntentLogin {
-		if err := s.TOFU.Claim(ctx, info.Sub, info.Email); err != nil {
-			if errors.Is(err, auth.ErrOwnerMismatch) {
-				http.Redirect(w, r, "/login?error=mismatch", http.StatusFound)
-				return
-			}
-			http.Error(w, "claim error", http.StatusInternalServerError)
-			return
-		}
 		s.Sessions.Issue(w, auth.Session{GoogleSub: info.Sub, Email: info.Email})
 	}
 

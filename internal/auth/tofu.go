@@ -15,28 +15,18 @@ type TOFU struct {
 
 func NewTOFU(settings *db.SettingRepo) *TOFU { return &TOFU{settings: settings} }
 
-// Claim records the first successful login as the instance owner. Subsequent
-// logins must match the recorded owner — anything else returns ErrOwnerMismatch.
+// Claim reserves ownership before account persistence. A storage failure
+// after this commit allows only the same identity to retry.
 func (t *TOFU) Claim(ctx context.Context, googleSub, email string) error {
-	storedSub, hasSub, err := t.settings.Get(ctx, db.SettingOwnerGoogleSub)
+	if googleSub == "" || email == "" {
+		return errors.New("incomplete owner identity")
+	}
+	claimed, err := t.settings.ClaimOwner(ctx, googleSub, email)
 	if err != nil {
 		return err
 	}
-	if !hasSub {
-		if err := t.settings.Set(ctx, db.SettingOwnerGoogleSub, googleSub); err != nil {
-			return err
-		}
-		if err := t.settings.Set(ctx, db.SettingOwnerEmail, email); err != nil {
-			return err
-		}
-		return nil
-	}
-	if storedSub != googleSub {
+	if !claimed {
 		return ErrOwnerMismatch
-	}
-	// Owner already matches — refresh the email in case it has changed.
-	if err := t.settings.Set(ctx, db.SettingOwnerEmail, email); err != nil {
-		return err
 	}
 	return nil
 }
