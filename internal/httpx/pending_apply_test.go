@@ -47,10 +47,12 @@ func (c *gatedCalendar) InsertEvent(ctx context.Context, id string, event *gcal.
 	return &gcal.Event{Id: "fixture-event"}, nil
 }
 
-func TestApplyWhileInFlight(t *testing.T)      { runApply(t, false) }
-func TestApplyAfterResultTimeout(t *testing.T) { runApply(t, true) }
+func TestApplyWhileInFlight(t *testing.T)      { runApply(t, 0) }
+func TestApplyAfterResultTimeout(t *testing.T) { runApply(t, 2) }
+func TestApplyTransientTimeout(t *testing.T)   { runApply(t, 1) }
 
-func runApply(t *testing.T, failResult bool) {
+func runApply(t *testing.T, failures int) {
+	failResult := failures == 2
 	t.Helper()
 	pool := dbtest.New(t)
 	ctx := t.Context()
@@ -87,16 +89,22 @@ func runApply(t *testing.T, failResult bool) {
 		t.Fatalf("staging: %d, %v", len(rows), err)
 	}
 	id := rows[0].ID
-	if failResult {
+	if failures > 0 {
 		// Inject a statement cancellation only on finalization, after the
 		// external write and local audit. The claim must survive rollback.
-		_, err = pool.Exec(ctx, `
+		// nextval survives the injected rollback, so only the first N
+		// attempts fail. An extra retry after two failures would succeed.
+		_, err = pool.Exec(ctx, fmt.Sprintf(`
+          CREATE SEQUENCE attempts;
           CREATE FUNCTION reject_result() RETURNS TRIGGER LANGUAGE plpgsql AS $$
           BEGIN
-            RAISE EXCEPTION 'fixture timeout' USING ERRCODE='57014';
+            IF nextval('attempts') <= %d THEN
+              RAISE EXCEPTION 'fixture timeout' USING ERRCODE='57014';
+            END IF;
+            RETURN NEW;
           END; $$;
           CREATE TRIGGER result_timeout BEFORE UPDATE OF result_jsonb ON ai_pending_action
-          FOR EACH ROW EXECUTE FUNCTION reject_result();`)
+          FOR EACH ROW EXECUTE FUNCTION reject_result();`, failures))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +162,7 @@ func runApply(t *testing.T, failResult bool) {
 	out := <-result
 	want := "already resolved"
 	if failResult {
-		if !strings.Contains(out.Body.String(), "Reconcile") || !strings.Contains(out.Body.String(), "fixture timeout") {
+		if out.Code != http.StatusInternalServerError || !strings.Contains(out.Body.String(), "Reconcile") || !strings.Contains(out.Body.String(), "unconfirmed") || strings.Contains(out.Body.String(), "fixture timeout") {
 			t.Fatalf("missing failure: %d %s", out.Code, out.Body)
 		}
 		if _, err := pool.Exec(ctx, "DROP TRIGGER result_timeout ON ai_pending_action"); err != nil {
@@ -163,6 +171,12 @@ func runApply(t *testing.T, failResult bool) {
 		want = "reconcile"
 	} else if out.Code != http.StatusFound {
 		t.Fatalf("apply: %d %s", out.Code, out.Body)
+	}
+	if failures > 0 {
+		var n int
+		if err := pool.QueryRow(ctx, "SELECT last_value FROM attempts").Scan(&n); err != nil || n != 2 {
+			t.Fatalf("finalization attempts: %d %v", n, err)
+		}
 	}
 	pool.Reset()
 	after := router()

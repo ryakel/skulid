@@ -19,12 +19,16 @@ import (
 )
 
 type fakeContinuation struct {
+	fail    bool
 	count   atomic.Int32
 	bounded atomic.Bool
 }
 
 func (f *fakeContinuation) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.count.Add(1)
+	if f.fail {
+		return nil, io.ErrUnexpectedEOF
+	}
 	if d, ok := req.Context().Deadline(); ok && time.Until(d) > 0 && time.Until(d) <= 5*time.Minute {
 		f.bounded.Store(true)
 	}
@@ -325,5 +329,88 @@ func TestRestartDoesNotReplayCombinedMessage(t *testing.T) {
 	}
 	if rows, err := after.messages.ListByConversation(ctx, conv); err != nil || len(rows) != 2 || rows[1].Role != db.RoleUser || mock.count.Load() != 0 {
 		t.Fatal("duplicated committed reply after restart")
+	}
+}
+
+func TestAdvanceFailsAfterCommit(t *testing.T) {
+	pool := dbtest.New(t)
+	a, mock, conv, ids := stagedPair(t, pool)
+	ctx := t.Context()
+	mock.fail = true
+	if err := a.ResolvePendingAction(ctx, ids[0], false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ResolvePendingAction(ctx, ids[1], false); err == nil || !strings.Contains(err.Error(), "results recorded") {
+		t.Fatalf("advance: %v", err)
+	}
+	pool.Reset()
+	after, resumed := freshAgent(pool)
+	for _, id := range ids {
+		if err := after.ResolvePendingAction(ctx, id, true); err == nil || !strings.Contains(err.Error(), "already resolved") {
+			t.Fatalf("replay: %v", err)
+		}
+	}
+	rows, err := after.messages.ListByConversation(ctx, conv)
+	if err != nil || len(rows) != 2 || rows[1].Role != db.RoleUser || mock.count.Load() != 1 || resumed.count.Load() != 0 {
+		t.Fatalf("combined result or model dispatch duplicated: %v", err)
+	}
+}
+
+func TestLegacyNullIsNotAResult(t *testing.T) {
+	pool := dbtest.New(t)
+	a, mock, conv, ids := stagedPair(t, pool)
+	ctx := t.Context()
+	// A legacy JSON null is distinct from the SQL NULL of an in-flight claim.
+	if _, err := pool.Exec(ctx, `UPDATE ai_pending_action SET status='applied',result_jsonb='null'::jsonb WHERE id=$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ResolvePendingAction(ctx, ids[0], true); err == nil || !strings.Contains(err.Error(), "reconcile") {
+		t.Fatalf("legacy result: %v", err)
+	}
+	if err := a.ResolvePendingAction(ctx, ids[1], false); err == nil || !strings.Contains(err.Error(), "reconcile") {
+		t.Fatalf("legacy sibling: %v", err)
+	}
+	legacy, err := a.pending.Get(ctx, ids[0])
+	if err != nil || legacy == nil || string(legacy.Result) != "null" {
+		t.Fatal("changed legacy data")
+	}
+	other, err := a.pending.Get(ctx, ids[1])
+	if err != nil || other == nil || other.Status != db.PendingStatusRejected || !json.Valid(other.Result) {
+		t.Fatal("lost known outcome")
+	}
+	rows, err := a.messages.ListByConversation(ctx, conv)
+	if err != nil || len(rows) != 1 || mock.count.Load() != 0 {
+		t.Fatal("continued through ambiguous result")
+	}
+}
+
+func TestFinalizeRequiresOriginalClaim(t *testing.T) {
+	pool := dbtest.New(t)
+	a, mock, _, ids := stagedPair(t, pool)
+	ctx := t.Context()
+	action, err := a.pending.Get(ctx, ids[0])
+	if err != nil || action == nil {
+		t.Fatal("missing action")
+	}
+	if ok, err := a.pending.Claim(ctx, ids[0], db.PendingStatusApplied); !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	result := json.RawMessage(`{"content":"provider confirmed","is_error":false}`)
+	for _, change := range []func(*db.AIPendingAction){
+		func(a *db.AIPendingAction) { a.ToolUseID = "other" },
+		func(a *db.AIPendingAction) { a.ToolName = "other" },
+		func(a *db.AIPendingAction) { a.ToolInput = json.RawMessage(`{"other":true}`) },
+	} {
+		changed := *action
+		change(&changed)
+		if ready, err := a.pending.Finalize(ctx, &changed, db.PendingStatusApplied, result, combinedResults); ready || err == nil || db.RetryFinalize(err) {
+			t.Fatal("accepted or retried mismatched result")
+		}
+	}
+	if ready, err := a.pending.Finalize(ctx, action, db.PendingStatusApplied, result, combinedResults); ready || err != nil {
+		t.Fatalf("original result: %v %v", ready, err)
+	}
+	if ready, err := a.pending.Finalize(ctx, action, db.PendingStatusApplied, result, combinedResults); ready || err == nil || mock.count.Load() != 0 {
+		t.Fatal("accepted duplicate result")
 	}
 }

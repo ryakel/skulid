@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -260,7 +262,7 @@ func (r *AIPendingActionRepo) ListForMessage(ctx context.Context, messageID int6
 func (r *AIPendingActionRepo) Claim(ctx context.Context, id int64, status string) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE ai_pending_action SET status = $2, resolved_at = NOW()
-		WHERE id = $1 AND status = 'pending'`, id, status)
+		WHERE id = $1 AND status = 'pending' AND result_jsonb IS NULL`, id, status)
 	if err != nil {
 		return false, err
 	}
@@ -320,6 +322,25 @@ func (r *AIPendingActionRepo) StageTurn(ctx context.Context, convID, msgID int64
 	})
 }
 
+// ErrLegacyResult means this result committed but a legacy sibling has
+// no usable outcome. It must not be synthesized or overwritten.
+var ErrLegacyResult = errors.New("result recorded. A legacy action lacks an outcome. Please reconcile it before continuing")
+
+// RetryFinalize covers transient persistence failures only. A retry must
+// still pass the original claim and SQL NULL guards, even after a lost ACK.
+func RetryFinalize(err error) bool {
+	var e *pgconn.PgError
+	if errors.As(err, &e) {
+		switch e.Code {
+		case "57014", "40001", "40P01", "55P03":
+			return true
+		}
+		return false
+	}
+	return pgconn.SafeToRetry(err) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // Finalize stores one claimed result. An applied/rejected claim with SQL NULL
 // result is still in progress. Serialize sibling finalizers on their assistant
 // message, then use a fresh READ COMMITTED snapshot for the sibling query.
@@ -328,7 +349,7 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 	if status != PendingStatusApplied && status != PendingStatusRejected || len(result) == 0 {
 		return false, errors.New("invalid action result")
 	}
-	ready := false
+	ready, legacy := false, false
 	err := pgx.BeginTxFunc(ctx, r.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if err := lockAssistantMessage(ctx, tx, action.MessageID, action.ConversationID); err != nil {
 			return err
@@ -336,8 +357,10 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 		tag, err := tx.Exec(ctx, `
             UPDATE ai_pending_action SET result_jsonb = $5, resolved_at = NOW()
             WHERE id = $1 AND conversation_id = $2 AND message_id = $3 AND status = $4
-              AND result_jsonb IS NULL AND jsonb_typeof($5::jsonb) = 'object'`,
-			action.ID, action.ConversationID, action.MessageID, status, result)
+              AND result_jsonb IS NULL AND jsonb_typeof($5::jsonb) = 'object'
+              AND tool_use_id=$6 AND tool_name=$7 AND tool_input_jsonb=$8::jsonb`,
+			action.ID, action.ConversationID, action.MessageID, status, result,
+			action.ToolUseID, action.ToolName, action.ToolInput)
 		if err != nil {
 			return err
 		}
@@ -355,16 +378,24 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 		if err != nil {
 			return err
 		}
+		waiting := false
 		for _, s := range siblings {
 			if s.ConversationID != action.ConversationID {
 				return errors.New("mismatched action conversation")
 			}
+			if string(s.Result) == "null" {
+				legacy = true
+			}
 			if s.Status == PendingStatusPending || len(s.Result) == 0 {
-				return nil
+				waiting = true
+				continue
 			}
 			if s.Status != PendingStatusApplied && s.Status != PendingStatusRejected {
 				return errors.New("unexpected action state")
 			}
+		}
+		if waiting || legacy {
+			return nil
 		}
 		content, err := assemble(siblings)
 		if err != nil {
@@ -379,6 +410,9 @@ func (r *AIPendingActionRepo) Finalize(ctx context.Context, action *AIPendingAct
 		ready = true
 		return nil
 	})
+	if err == nil && legacy {
+		return false, ErrLegacyResult
+	}
 	return ready && err == nil, err
 }
 

@@ -136,6 +136,9 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 		if current == nil {
 			return errors.New("action not found")
 		}
+		if string(current.Result) == "null" {
+			return errors.New("legacy action outcome unknown. Please reconcile it before continuing")
+		}
 		if len(current.Result) == 0 {
 			return errors.New("action already claimed. If no longer running, reconcile the external outcome before taking further action")
 		}
@@ -162,11 +165,22 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	}
 	// Execution is outside the transaction. Only the caller that durably
 	// appends the combined tool results may request the next model turn.
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	ready, err := a.pending.Finalize(finish, action, status, resultJSON, combinedResults)
-	cancel()
+	finish := func() (bool, error) {
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return a.pending.Finalize(persist, action, status, resultJSON, combinedResults)
+	}
+	ready, err := finish()
+	if err != nil && db.RetryFinalize(err) {
+		// Only the winning worker has the original result. Retry persistence
+		// once, with the same bytes. Never call the tool or claim again.
+		ready, err = finish()
+	}
+	if errors.Is(err, db.ErrLegacyResult) {
+		return err
+	}
 	if err != nil {
-		return fmt.Errorf("action claimed. Reconcile the saved result before proceeding: %w", err)
+		return errors.New("action claimed, result persistence unconfirmed. Reconcile the conversation, audit and external outcome before proceeding. Do not repeat the action")
 	}
 	if !ready {
 		return nil
