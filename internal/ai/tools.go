@@ -3,12 +3,14 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	gcal "google.golang.org/api/calendar/v3"
+	"google.golang.org/api/googleapi"
 
 	"github.com/ryakel/skulid/internal/calendar"
 	"github.com/ryakel/skulid/internal/db"
@@ -709,6 +711,8 @@ type createEventInput struct {
 	Attendees   []string `json:"attendees"`
 }
 
+var errInsertUnconfirmed = errors.New("calendar creation unconfirmed. Do not repeat the action. Please reconcile the calendar, audit and original conversation")
+
 func (t *Toolbox) createEvent(ctx context.Context, input json.RawMessage) (string, error) {
 	var p createEventInput
 	if err := json.Unmarshal(input, &p); err != nil {
@@ -740,8 +744,20 @@ func (t *Toolbox) createEvent(ctx context.Context, input json.RawMessage) (strin
 		ev.Attendees = append(ev.Attendees, &gcal.EventAttendee{Email: e})
 	}
 	saved, err := cli.InsertEvent(ctx, cal.GoogleCalendarID, ev)
+	// A lost response does not mean the provider rejected the insert.
+	// Only an explicit refusal can safely become an ordinary tool error.
 	if err != nil {
-		return "", err
+		var refusal *googleapi.Error
+		if errors.As(err, &refusal) {
+			switch refusal.Code {
+			case 400, 401, 403, 404, 412, 422, 429:
+				return "", err
+			}
+		}
+		return "", errInsertUnconfirmed
+	}
+	if saved == nil || strings.TrimSpace(saved.Id) == "" {
+		return "", errInsertUnconfirmed
 	}
 	t.logAudit(ctx, "create", saved.Id, fmt.Sprintf("created %q on calendar #%d", p.Summary, p.CalendarID))
 	return marshalToolResult(map[string]any{"event_id": saved.Id, "status": "created"})

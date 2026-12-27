@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,12 @@ func (a *Agent) SendUserMessage(ctx context.Context, convID int64, text string) 
 		return errors.New("conversation is awaiting confirmation; resolve pending actions first")
 	}
 
+	// A legacy worker could stop while staging siblings, leaving
+	// thinking durable. Match the UI and do not append into a busy turn.
+	if conv.State != db.ConvStateIdle {
+		return errors.New("conversation is busy. If the worker stopped, reconcile the interrupted turn before continuing")
+	}
+
 	content := []ContentBlock{{Type: "text", Text: text}}
 	contentJSON, err := json.Marshal(content)
 	if err != nil {
@@ -118,14 +125,63 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 	if action == nil {
 		return errors.New("action not found")
 	}
-	if action.Status != db.PendingStatusPending {
-		return errors.New("action already resolved")
+	if action.Status == db.PendingStatusLegacy {
+		return errors.New("pre-upgrade action held. Do not repeat it. Please reconcile the original request and external outcome")
+	}
+	status := db.PendingStatusRejected
+	if apply {
+		status = db.PendingStatusApplied
+	}
+	claimed, err := a.pending.Claim(ctx, actionID, status)
+	if err != nil {
+		// The UPDATE may have committed even if its reply was lost.
+		// Observation cannot prove who won. Never dispatch, retry or
+		// synthesize a result from this read, even on an exact match.
+		verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		current, readErr := a.pending.Get(verify, actionID)
+		observation := "claim unconfirmed"
+		if readErr == nil && current != nil && current.ID == action.ID &&
+			current.ConversationID == action.ConversationID && current.MessageID == action.MessageID &&
+			current.ToolUseID == action.ToolUseID && current.ToolName == action.ToolName &&
+			bytes.Equal(current.ToolInput, action.ToolInput) {
+			switch current.Status {
+			case db.PendingStatusPending:
+				observation = "claim unconfirmed, action still pending at last check"
+			case db.PendingStatusApplied, db.PendingStatusRejected:
+				observation = "action claimed, ownership unconfirmed"
+			}
+		}
+		return errors.New(observation + ". This request did not dispatch the action. Do not repeat it. Please reconcile the conversation, audit and external outcome before proceeding")
+	}
+	if !claimed {
+		// A newer attempt may have won after Get. Never rerun its effect,
+		// including after a restart with no durable result.
+		current, err := a.pending.Get(ctx, actionID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return errors.New("action not found")
+		}
+		if _, _, ok := db.DecodeToolResult(current.Result); len(current.Result) > 0 && !ok {
+			return errors.New("legacy action outcome unknown. Please reconcile it before continuing")
+		}
+		if len(current.Result) == 0 {
+			return errors.New("action already claimed. If no longer running, reconcile the external outcome before taking further action")
+		}
+		return errors.New("action already resolved. Check the conversation before taking further action")
 	}
 
 	var resultJSON json.RawMessage
 	if apply {
 		tb := NewToolbox(a.accounts, a.calendars, a.audit, a.tasks, a.taskChunks, a.habits, a.occurrences, a.scheduler, a.clientFor, action.ConversationID)
 		resultStr, err := tb.Execute(ctx, action.ToolName, action.ToolInput)
+		if errors.Is(err, errInsertUnconfirmed) {
+			// Keep the original claim without a result. Even when the
+			// last sibling finishes, no turn can stage a replacement.
+			return errInsertUnconfirmed
+		}
 		isError := err != nil
 		if err != nil {
 			resultStr = err.Error()
@@ -134,59 +190,56 @@ func (a *Agent) ResolvePendingAction(ctx context.Context, actionID int64, apply 
 			"content":  resultStr,
 			"is_error": isError,
 		})
-		if err := a.pending.Resolve(ctx, actionID, db.PendingStatusApplied, resultJSON); err != nil {
-			return err
-		}
 	} else {
 		resultJSON, _ = json.Marshal(map[string]any{
 			"content":  "User rejected this action; do not retry without further instruction.",
 			"is_error": true,
 		})
-		if err := a.pending.Resolve(ctx, actionID, db.PendingStatusRejected, resultJSON); err != nil {
-			return err
-		}
 	}
-
-	// If there are still pending actions for this assistant turn, just wait.
-	siblings, err := a.pending.ListForMessage(ctx, action.MessageID)
-	if err != nil {
+	// Execution is outside the transaction. Only the caller that durably
+	// appends the combined tool results may request the next model turn.
+	finish := func() (bool, error) {
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		return a.pending.Finalize(persist, action, status, resultJSON, combinedResults)
+	}
+	ready, err := finish()
+	if err != nil && db.RetryFinalize(err) {
+		// Only the winning worker has the original result. Retry persistence
+		// once, with the same bytes. Never call the tool or claim again.
+		ready, err = finish()
+	}
+	if errors.Is(err, db.ErrLegacyResult) {
 		return err
 	}
-	for _, s := range siblings {
-		if s.Status == db.PendingStatusPending {
-			return nil
-		}
+	if err != nil {
+		return errors.New("action claimed, result persistence unconfirmed. Reconcile the conversation, audit and external outcome before proceeding. Do not repeat the action")
+	}
+	if !ready {
+		return nil
 	}
 
-	// All siblings resolved — synthesize the user message that carries every
-	// tool_result back to the model, then continue the loop.
+	// The original caller may already be gone. Once the combined reply
+	// commits, give its sole continuation a bounded turn of its own. Never
+	// repeat dispatch or assume an interrupted provider call did not run.
+	next, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	defer stop()
+	if err := a.advance(next, action.ConversationID); err != nil {
+		return fmt.Errorf("results recorded. Check the conversation before continuing: %w", err)
+	}
+	return nil
+}
+
+func combinedResults(siblings []db.AIPendingAction) (json.RawMessage, error) {
 	results := make([]ContentBlock, 0, len(siblings))
 	for _, s := range siblings {
-		var r struct {
-			Content string `json:"content"`
-			IsError bool   `json:"is_error"`
+		content, failed, ok := db.DecodeToolResult(s.Result)
+		if !ok {
+			return nil, fmt.Errorf("invalid stored tool result for action %d", s.ID)
 		}
-		_ = json.Unmarshal(s.Result, &r)
-		results = append(results, ContentBlock{
-			Type:      "tool_result",
-			ToolUseID: s.ToolUseID,
-			Content:   r.Content,
-			IsError:   r.IsError,
-		})
+		results = append(results, ContentBlock{Type: "tool_result", ToolUseID: s.ToolUseID, Content: content, IsError: failed})
 	}
-	contentJSON, err := json.Marshal(results)
-	if err != nil {
-		return err
-	}
-	if _, err := a.messages.Insert(ctx, &db.AIMessage{
-		ConversationID: action.ConversationID,
-		Role:           db.RoleUser,
-		Content:        contentJSON,
-	}); err != nil {
-		return err
-	}
-	_ = a.conversations.SetState(ctx, action.ConversationID, db.ConvStateIdle)
-	return a.advance(ctx, action.ConversationID)
+	return json.Marshal(results)
 }
 
 // advance runs the model + auto-tool loop until the conversation reaches a
@@ -233,20 +286,13 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 		}
 
 		tb := NewToolbox(a.accounts, a.calendars, a.audit, a.tasks, a.taskChunks, a.habits, a.occurrences, a.scheduler, a.clientFor, convID)
-		var stagedAny bool
+		var staged []db.AIPendingAction
 		results := make([]ContentBlock, 0, len(toolUses))
 		for _, tu := range toolUses {
 			if IsWrite(tu.Name) {
-				if _, err := a.pending.Insert(ctx, &db.AIPendingAction{
-					ConversationID: convID,
-					MessageID:      assistantMsgID,
-					ToolUseID:      tu.ID,
-					ToolName:       tu.Name,
-					ToolInput:      tu.Input,
-				}); err != nil {
-					return err
-				}
-				stagedAny = true
+				staged = append(staged, db.AIPendingAction{
+					ToolUseID: tu.ID, ToolName: tu.Name, ToolInput: tu.Input, Status: db.PendingStatusPending,
+				})
 				continue
 			}
 			out, err := tb.Execute(ctx, tu.Name, tu.Input)
@@ -258,7 +304,7 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 			})
 		}
 
-		if stagedAny {
+		if len(staged) > 0 {
 			// We must not call the API again until the user resolves writes; any
 			// read tool_results computed in this same turn ride alongside as
 			// pre-resolved pending actions so the eventual replay assembles them
@@ -268,17 +314,11 @@ func (a *Agent) advance(ctx context.Context, convID int64) error {
 					"content":  r.Content,
 					"is_error": r.IsError,
 				})
-				if _, err := a.pending.InsertResolved(ctx, &db.AIPendingAction{
-					ConversationID: convID,
-					MessageID:      assistantMsgID,
-					ToolUseID:      r.ToolUseID,
-					ToolName:       "_auto_executed",
-				}, db.PendingStatusApplied, resultJSON); err != nil {
-					return err
-				}
+				staged = append(staged, db.AIPendingAction{
+					ToolUseID: r.ToolUseID, ToolName: "_auto_executed", Status: db.PendingStatusApplied, Result: resultJSON,
+				})
 			}
-			_ = a.conversations.SetState(ctx, convID, db.ConvStateAwaitingConfirmation)
-			return nil
+			return a.pending.StageTurn(ctx, convID, assistantMsgID, staged)
 		}
 
 		// Pure read iteration — feed results back as a new user message and loop.

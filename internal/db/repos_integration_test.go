@@ -666,3 +666,58 @@ func TestCategoryRepoSeedsBuiltIns(t *testing.T) {
 		t.Errorf("a missing slug should be (nil, nil), got (%v, %v)", missing, err)
 	}
 }
+
+// Two Applies racing on one staged action must execute it once. Claim is the
+// only thing standing between a double-click and a duplicated Google write.
+func TestAIPendingActionClaimIsExclusive(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+
+	convID, err := NewAIConversationRepo(pool).Create(ctx, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgID, err := NewAIMessageRepo(pool).Insert(ctx, &AIMessage{ConversationID: convID, Role: "assistant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewAIPendingActionRepo(pool)
+	id, err := r.Insert(ctx, &AIPendingAction{
+		ConversationID: convID, MessageID: msgID, ToolUseID: "tu_1", ToolName: "create_event",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const racers = 8
+	wins := make(chan bool, racers)
+	for range racers {
+		go func() {
+			ok, err := r.Claim(ctx, id, PendingStatusApplied)
+			if err != nil {
+				t.Error(err)
+			}
+			wins <- ok
+		}()
+	}
+	won := 0
+	for range racers {
+		if <-wins {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d of %d concurrent claims won, want exactly 1", won, racers)
+	}
+
+	if ok, err := r.Claim(ctx, id, PendingStatusRejected); err != nil || ok {
+		t.Fatalf("claiming a resolved action: ok=%v err=%v, want false", ok, err)
+	}
+	got, err := r.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != PendingStatusApplied || got.ResolvedAt == nil {
+		t.Fatalf("after claim: status=%q resolved_at=%v", got.Status, got.ResolvedAt)
+	}
+}
